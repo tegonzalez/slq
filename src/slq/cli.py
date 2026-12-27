@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, TextIO
 from .context import with_context
 from .cursor import Cursor
 from .output import render_records
+from .pushdown import TimeBounds
 from .query import ParseError, extract_output_fields, parse
 from .schema import (
     CANONICAL_FIELDS,
@@ -98,7 +99,7 @@ def main(argv: Optional[List[str]] = None, out: TextIO = sys.stdout, err: TextIO
         except (OSError, ValueError):
             pass
         return 0
-    except argparse.ArgumentTypeError as exc:
+    except (argparse.ArgumentTypeError, UnknownFieldError) as exc:
         err.write(f"slq: {exc}\n")
         return 2
     except SystemExit as exc:
@@ -201,12 +202,22 @@ def _run_query(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     since = _parse_time(args.since)
     until = _parse_time(args.until)
 
-    records = _collect_records(ast, env={"since": since, "until": until})
+    bounds = TimeBounds(since=since, until=until)
+    env = {
+        "time_bounds": bounds,
+        "since": bounds.since,
+        "until": bounds.until,
+        "context": args.context,
+        "limit": args.limit,
+    }
+    records = _collect_records(ast, env)
     if args.context > 0:
-        records = with_context(records, ast, args.context)
-        cursor = Cursor(records, since=since, until=until, limit=args.limit, fields=fields)
+        records = with_context(records, ast, args.context, bounds=bounds)
+        cursor = Cursor(records, limit=args.limit, fields=fields)
     else:
-        cursor = Cursor(records, ast=ast, since=since, until=until, limit=args.limit, fields=fields)
+        cursor = Cursor(
+            records, ast=ast, bounds=bounds, limit=args.limit, fields=fields
+        )
 
     if args.stats:
         records_out = stats(cursor)
@@ -279,7 +290,7 @@ def _list_all_sources() -> Iterator[Record]:
 def _collect_records(ast: Any, env: Optional[Dict[str, Any]] = None) -> Iterable[Record]:
     def gen():
         for source in SOURCES:
-            if not source.can_answer(ast):
+            if not source.can_answer(ast, env):
                 continue
             for record in source.records(ast, env):
                 yield record

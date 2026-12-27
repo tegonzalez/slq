@@ -199,6 +199,24 @@ def test_invalid_since_returns_user_error_without_exception(cli_sources):
     assert "not-a-time" in err.getvalue()
 
 
+def test_invalid_projected_field_returns_user_error_without_exception(cli_sources):
+    # Given: an unknown projected field supplied through the public CLI.
+    original = cli.SOURCES
+    cli.SOURCES = cli_sources
+    try:
+        out = io.StringIO()
+        err = io.StringIO()
+
+        # When: the query is executed.
+        rc = cli.main([":kind/user/", "-F", "not_a_field"], out=out, err=err)
+    finally:
+        cli.SOURCES = original
+
+    # Then: the CLI reports a controlled usage error.
+    assert rc == 2
+    assert "unknown field 'not_a_field'" in err.getvalue()
+
+
 def test_closed_stdout_pipe_exits_without_broken_pipe_error():
     child_code = """
 import slq.cli as cli
@@ -208,7 +226,7 @@ from slq.schema import Record
 class Source:
     name = "pipe"
 
-    def can_answer(self, ast):
+    def can_answer(self, ast, env=None):
         return True
 
     def records(self, ast, env=None):
@@ -232,3 +250,19 @@ raise SystemExit(cli.main(["/x/"]))
     return_code = process.wait()
     assert return_code == 0
     assert "BrokenPipeError" not in stderr
+
+
+@pytest.mark.parametrize(
+    "argv", [[":kind/user/", "-F", "bad_field"], ["ls", "-F", "bad_field"]]
+)
+def test_invalid_field_prints_one_line_and_no_traceback(argv):
+    child = "import slq.cli as cli; cli.SOURCES = []; "
+    process = subprocess.run(
+        [sys.executable, "-c", f"{child}raise SystemExit(cli.main({argv}))"],
+        capture_output=True,
+        text=True,
+    )
+    assert process.returncode == 2
+    assert "Traceback" not in process.stderr
+    assert process.stderr.startswith("slq: unknown field 'bad_field'")
+    assert process.stderr.count("\n") == 1

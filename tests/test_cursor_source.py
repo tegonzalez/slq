@@ -130,7 +130,7 @@ def test_cursor_events_use_one_joined_statement(cursor_db: Path) -> None:
 
     assert [record.record_id for record in records] == [USER_BUBBLE_ID]
     assert len(selects) == 1
-    assert "LEFT JOIN composerHeaders" in selects[0]
+    assert "JOIN cursorDiskKV" in selects[0]
 
 
 def test_cursor_records_both_createdat_shapes_and_since(cursor_db: Path) -> None:

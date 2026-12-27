@@ -10,10 +10,25 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import aiosqlite
 
 from ..eval import allows_kind
-from ..pushdown import QueryRequest, SQLBuilder, SQLColumn, drop_field
+from ..pushdown import (
+    QueryRequest,
+    SQLBuilder,
+    SQLColumn,
+)
 from ..query import QueryAST
 from ..schema import Record, SessionRecord
-from . import DataSource, _extract_text, _parse_timestamp, _session_sort_key
+from . import (
+    DataSource,
+    _extract_text,
+    _parse_timestamp,
+    _session_sort_key,
+    _sql_timestamp,
+    _utc_timestamp,
+)
+
+_STREAM_END = object()
+# Fields that are the same on every row of a session.
+_SESSION_FIELDS = ("tool", "session_id", "cwd", "project")
 
 
 class DevinSource(DataSource):
@@ -94,25 +109,35 @@ class DevinSource(DataSource):
         ast: Optional[QueryAST] = None,
         env: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Record]:
-        env = env or {}
-        since = env.get("since")
-        until = env.get("until")
-        request = QueryRequest(ast=ast, env=env, since=since, until=until)
+        request = self.query_request(ast, env)
+        if request.bounds.is_impossible:
+            return
 
         for path in self.admitted_paths(env):
-            q: queue.Queue = queue.Queue(maxsize=64)
+            yield from self._records_stream(request, path)
 
-            def _runner(p: Path = path) -> None:
-                asyncio.run(self._records_async(request, p, q))
+    def _records_stream(self, request: QueryRequest, path: Path) -> Iterator[Record]:
+        out: queue.Queue = queue.Queue(maxsize=64)
+        errors: List[BaseException] = []
 
-            thread = threading.Thread(target=_runner, daemon=True)
-            thread.start()
-            while True:
-                rec = q.get()
-                if rec is None:
-                    break
-                yield rec
-            thread.join()
+        def _runner() -> None:
+            try:
+                asyncio.run(self._records_async(request, path, out))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                out.put(_STREAM_END)
+
+        thread = threading.Thread(target=_runner, daemon=True)
+        thread.start()
+        while True:
+            rec = out.get()
+            if rec is _STREAM_END:
+                break
+            yield rec
+        thread.join()
+        if errors:
+            raise errors[0]
 
     async def _records_async(
         self,
@@ -120,13 +145,13 @@ class DevinSource(DataSource):
         path: Path,
         out: queue.Queue,
     ) -> None:
-        builder = self._event_columns(str(path))
-        since = request.since
-        until = request.until
-
         need_session = request.ast is not None and allows_kind(request.ast, "session")
-        query_ast = drop_field(request.ast, "kind") if need_session else request.ast
-        where, params = builder.build(query_ast, since=since, until=until)
+        # Session aggregates and context neighbors need every row of a session.
+        if need_session or (request.env or {}).get("context", 0) > 0:
+            where, params = self._session_scope(request, str(path))
+        else:
+            builder = self._event_columns(str(path))
+            where, params = builder.build(request.ast, bounds=request.bounds)
 
         sql = f"""
         SELECT
@@ -185,8 +210,6 @@ class DevinSource(DataSource):
                     if session:
                         out.put(session)
 
-        out.put(None)
-
     def _open_db(self, path: Path) -> aiosqlite.Connection:
         return aiosqlite.connect(f"file:{path}?mode=ro", uri=True)
 
@@ -198,10 +221,31 @@ class DevinSource(DataSource):
             lambda pattern, value: 1 if re.search(pattern or "", value or "") else 0,
             deterministic=True,
         )
+        await db.create_function("slq_timestamp", 1, _sql_timestamp, deterministic=True)
         return db
 
+    def _session_scope(
+        self, request: QueryRequest, db_path: str
+    ) -> Tuple[str, List[Any]]:
+        """Select whole sessions that can hold a match; the cursor filters rows."""
+        columns = self._columns(db_path)
+        constant = SQLBuilder({name: columns[name] for name in _SESSION_FIELDS})
+        where, params = constant.build(request.ast)
+        if request.bounds.is_bounded:
+            dated = SQLBuilder({"timestamp": columns["timestamp"]})
+            in_bounds, bound_params = dated.build(None, bounds=request.bounds)
+            where = (
+                f"({where}) AND m.session_id IN "
+                f"(SELECT m.session_id FROM message_nodes m WHERE {in_bounds})"
+            )
+            params = params + bound_params
+        return where, params
+
     def _event_columns(self, db_path: str) -> SQLBuilder:
-        c = {
+        return SQLBuilder(self._columns(db_path))
+
+    def _columns(self, db_path: str) -> Dict[str, SQLColumn]:
+        return {
             "tool": SQLColumn("'devin'"),
             "session_id": SQLColumn("m.session_id"),
             "record_id": SQLColumn("m.session_id || '-' || m.node_id"),
@@ -209,7 +253,8 @@ class DevinSource(DataSource):
                 "CASE WHEN m.parent_node_id IS NULL THEN '' ELSE m.session_id || '-' || m.parent_node_id END"
             ),
             "timestamp": SQLColumn(
-                "COALESCE(strftime('%Y-%m-%d %H:%M:%S', datetime(json_extract(m.chat_message, '$.metadata.created_at'))), '')"
+                "substr(slq_timestamp("
+                "json_extract(m.chat_message, '$.metadata.created_at')), 1, 19)"
             ),
             "end_timestamp": SQLColumn("''"),
             "kind": SQLColumn(self._kind_sql()),
@@ -228,7 +273,6 @@ class DevinSource(DataSource):
             "record_count": SQLColumn("''"),
             "duration": SQLColumn(self._duration_sql()),
         }
-        return SQLBuilder(c)
 
     @staticmethod
     def _kind_sql() -> str:
@@ -357,7 +401,7 @@ class DevinSource(DataSource):
                 f"{session_id}-{parent_node_id}" if parent_node_id is not None else None
             ),
             short_hash=DevinSource._short_hash(session_id),
-            timestamp=_parse_timestamp(meta.get("created_at")),
+            timestamp=_utc_timestamp(meta.get("created_at")),
             end_timestamp=None,
             kind=kind,
             role=role,

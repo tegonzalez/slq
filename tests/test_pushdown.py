@@ -1,4 +1,5 @@
 import datetime
+import sqlite3
 
 import pytest
 
@@ -108,9 +109,12 @@ def test_since_until_appended():
     assert "COALESCE(body, '') REGEXP ?" in where
     assert ">= ?" in where
     assert "<= ?" in where
-    assert params[0] == "hello"
-    assert params[1] == "2026-08-21 00:00:00"
-    assert params[2] == "2026-08-22 00:00:00"
+    assert where.count("NULLIF(") == 2
+    assert params == [
+        "hello",
+        *["2026-08-21 00:00:00"] * 2,
+        *["2026-08-22 00:00:00"] * 2,
+    ]
 
 
 def test_query_request_defaults():
@@ -120,3 +124,31 @@ def test_query_request_defaults():
     assert req.since is None
     assert req.until is None
     assert req.limit is None
+
+
+@pytest.mark.parametrize("bound", ["since", "until"])
+def test_time_predicates_admit_undated_rows(bound):
+    builder = SQLBuilder({"timestamp": SQLColumn("ts")})
+    at = datetime.datetime(2026, 8, 21, tzinfo=datetime.timezone.utc)
+    where, params = builder.build(None, **{bound: at})
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE t (name, ts)")
+        db.executemany(
+            "INSERT INTO t VALUES (?, ?)",
+            [("null", None), ("empty", ""), ("on", "2026-08-21 00:00:00")],
+        )
+        rows = db.execute(f"SELECT name FROM t WHERE {where}", params).fetchall()
+    assert sorted(name for (name,) in rows) == ["empty", "null", "on"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "! (:content/hello/ :model/gpt/)",
+        "! (:content/hello/ | :model/gpt/)",
+        "! (! (:content/hello/ :model/gpt/))",
+        "! (:kind :content/hello/ :model/gpt/)",
+    ],
+)
+def test_negating_a_partly_mapped_group_is_not_pushed(expression):
+    assert _builder().build(parse(expression)) == ("1=1", [])

@@ -128,11 +128,15 @@ class ClaudeSource(DataSource):
         return base.parent / "sessions"
 
     def records(self, ast: QueryAST, env: Optional[Dict[str, Any]] = None) -> Iterator[Record]:
+        bounds = self.time_bounds(env)
+        disable_mtime = bool((env or {}).get("disable_mtime_prune"))
+        if bounds.is_impossible:
+            return
         for base in self.admitted_paths(env):
             profile = _infer_profile(base)
             if not _allows_value_on_file(ast, "profile", profile):
                 continue
-            metadata = self._load_metadata(self._sessions_dir_for_base(base, env))
+            metadata = None
             for project_dir in sorted(base.iterdir()):
                 if not project_dir.is_dir():
                     continue
@@ -143,6 +147,12 @@ class ClaudeSource(DataSource):
                     session_id = file.stem
                     if not _allows_value_on_file(ast, "session_id", session_id):
                         continue
+                    if not disable_mtime and not bounds.admits_file(file):
+                        continue
+                    if metadata is None:
+                        metadata = self._load_metadata(
+                            self._sessions_dir_for_base(base, env)
+                        )
                     meta = metadata.get(session_id)
                     cwd = (meta or {}).get("cwd")
                     if not _allows_value_on_file(ast, "cwd", cwd):
@@ -230,6 +240,8 @@ class ClaudeSource(DataSource):
             try:
                 with file.open("r", encoding="utf-8", errors="replace") as f:
                     data = json.load(f)
+                if not isinstance(data, dict):
+                    continue
                 sid = data.get("sessionId")
                 if sid:
                     out[sid] = data
@@ -250,8 +262,6 @@ class ClaudeSource(DataSource):
         need_session = allows_kind(ast, "session")
 
         def mapper(idx: int, obj: Optional[Dict[str, Any]]) -> Optional[Record]:
-            if not obj:
-                return None
             return self._map_record(obj, file, session_id, project, profile, meta, idx)
 
         if need_session:
@@ -269,14 +279,16 @@ class ClaudeSource(DataSource):
 
     def _map_record(
         self,
-        obj: Dict[str, Any],
+        obj: Optional[Dict[str, Any]],
         file: Path,
         session_id: Optional[str],
         project: Optional[str],
         profile: Optional[str],
         meta: Optional[Dict[str, Any]],
         idx: int,
-    ) -> Record:
+    ) -> Optional[Record]:
+        if not isinstance(obj, dict) or not obj:
+            return None
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         ts = _parse_timestamp(obj.get("timestamp") or msg.get("timestamp") or msg.get("created_at"))
         role = msg.get("role") or obj.get("role")

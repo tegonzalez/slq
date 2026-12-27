@@ -169,7 +169,9 @@ def _to_datetime(value: Any) -> Optional[datetime.datetime]:
         return dt
     if isinstance(value, (int, float)):
         v = value
-        if v > 1e12:
+        if abs(v) > 1e15:
+            v = v / 1_000_000_000.0
+        elif abs(v) > 1e12:
             v = v / 1000.0
         return datetime.datetime.fromtimestamp(v, tz=datetime.timezone.utc)
     raise QueryError(f"cannot parse timestamp {value!r}")

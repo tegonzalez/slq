@@ -16,19 +16,17 @@ from ..eval import allows_kind
 from ..pushdown import QueryRequest
 from ..query import QueryAST
 from ..schema import Record, SessionRecord
-from . import DataSource, _parse_timestamp, _session_sort_key
-from .cursor_sql import EVENT_KINDS, columns, event_query, session_query
+from . import DataSource, _session_sort_key, _sql_timestamp, _utc_timestamp
+from .cursor_sql import (
+    EVENT_KINDS,
+    columns,
+    header_filter,
+    session_query,
+    source_event_query,
+)
 
 
 _STREAM_END = object()
-
-
-def _cursor_timestamp(value: Any) -> Optional[datetime.datetime]:
-    """Normalize Cursor's mixed timestamp shapes to UTC."""
-    timestamp = _parse_timestamp(value)
-    if timestamp is None:
-        return None
-    return timestamp.astimezone(datetime.timezone.utc)
 
 
 class CursorSource(DataSource):
@@ -91,16 +89,15 @@ class CursorSource(DataSource):
         ast: Optional[QueryAST] = None,
         env: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Record]:
-        env = env or {}
-        since = env.get("since")
-        until = env.get("until")
-        request = QueryRequest(ast=ast, env=env, since=since, until=until)
+        request = self.query_request(ast, env)
+        if request.bounds.is_impossible:
+            return
         paths = self.admitted_paths(env)
         if not paths:
             return
 
         need_session = request.ast is not None and allows_kind(request.ast, "session")
-        need_events = request.ast is None or any(
+        need_events = (env or {}).get("context", 0) > 0 or request.ast is None or any(
             allows_kind(request.ast, k) for k in EVENT_KINDS
         )
 
@@ -181,10 +178,17 @@ class CursorSource(DataSource):
         self, request: QueryRequest, path: Path, out: queue.Queue
     ) -> None:
         builder = columns()
-        since = request.since
-        until = request.until
-        where, params = builder.build(request.ast, since=since, until=until)
-        sql = event_query(where)
+        if (request.env or {}).get("context", 0) > 0:
+            where, params = builder.build(None)
+        else:
+            where, params = builder.build(request.ast, bounds=request.bounds)
+        bounds = request.bounds
+        if bounds.since is not None:
+            # Context rows ignore the bounds, but a composer with no match has none.
+            clause, cutoff = header_filter(bounds.since, bounds.skew_seconds)
+            where = f"({where}) AND {clause}"
+            params = params + cutoff
+        sql = source_event_query(where)
 
         async with self._open_db(path) as db:
             await self._init_db(db)
@@ -205,6 +209,7 @@ class CursorSource(DataSource):
             lambda pattern, value: 1 if re.search(pattern or "", value or "") else 0,
             deterministic=True,
         )
+        await db.create_function("slq_timestamp", 1, _sql_timestamp, deterministic=True)
         return db
 
     @staticmethod
@@ -253,7 +258,7 @@ class CursorSource(DataSource):
             tool=CursorSource.name,
             session_id=session_id,
             record_id=bubble_id,
-            timestamp=_cursor_timestamp(bubble.get("createdAt")),
+            timestamp=_utc_timestamp(bubble.get("createdAt")),
             kind=kind,
             role=role,
             rec_type="bubble",
@@ -280,8 +285,8 @@ class CursorSource(DataSource):
         workspace = (
             (header.get("workspaceIdentifier") or {}).get("uri") or {}
         ).get("fsPath")
-        created = _cursor_timestamp(row["createdAt"])
-        updated = _cursor_timestamp(row["lastUpdatedAt"])
+        created = _utc_timestamp(row["createdAt"])
+        updated = _utc_timestamp(row["lastUpdatedAt"])
         duration: Optional[float] = None
         if created is not None and updated is not None:
             duration = (updated - created).total_seconds()
