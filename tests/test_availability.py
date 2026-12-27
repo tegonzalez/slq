@@ -3,10 +3,10 @@ from pathlib import Path
 
 import slq.cli as cli
 from slq.query import parse
+from slq.sources.antigravity import AntigravitySource
 from slq.sources.claude import ClaudeSource
 from slq.sources.codex import CodexSource
 from slq.sources.devin import DevinSource
-
 
 BASE = Path(__file__).parent / "fixtures"
 MISSING = BASE / "missing"
@@ -116,3 +116,66 @@ def test_claude_source_adopts_base_predicate():
 def test_devin_source_adopts_base_predicate() -> None:
     source = DevinSource(paths=[MISSING / "sessions.db"])
     assert source.available() is False
+
+
+CONVERSATION_ID = "12345678-1111-2222-3333-444444444444"
+
+
+def _antigravity_store(store: Path) -> Path:
+    logs = store / "brain" / CONVERSATION_ID / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript_full.jsonl").write_text(
+        '{"step_index": 0, "type": "USER_INPUT", '
+        '"created_at": "2026-09-01T10:00:00Z", "content": "hello"}\n'
+    )
+    return store
+
+
+def test_antigravity_source_admits_stores_and_containers(tmp_path: Path) -> None:
+    store = _antigravity_store(tmp_path / "agy-sessions" / "chat")
+    database_only = tmp_path / "database-only"
+    database_only.mkdir()
+    (database_only / "conversation_summaries.db").touch()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    source = AntigravitySource([MISSING])
+    assert source.admits(store)
+    assert source.admits(store.parent)
+    assert source.admits(database_only)
+    assert not source.admits(empty)
+    assert source.available() is False
+    assert source.can_answer(parse(":tool/antigravity/")) is False
+
+
+def test_antigravity_list_emits_one_record_per_admitted_path(tmp_path: Path) -> None:
+    store = _antigravity_store(tmp_path / "antigravity-cli")
+    alias = tmp_path / "alias"
+    alias.symlink_to(store)
+
+    records = list(AntigravitySource([store, alias, MISSING]).list())
+    assert [(r.tool, r.path, r.profile) for r in records] == [
+        ("antigravity", str(store), "cli")
+    ]
+
+
+def test_ls_antigravity(tmp_path: Path, monkeypatch) -> None:
+    store = _antigravity_store(tmp_path / "store")
+    monkeypatch.setattr(cli, "SOURCES", [AntigravitySource([store])])
+    out = io.StringIO()
+    err = io.StringIO()
+
+    assert cli.main(["ls", "antigravity"], out=out, err=err) == 0
+    assert out.getvalue() == "2026-09-01 10:00:00\t12345678\n"
+    assert err.getvalue() == ""
+
+
+def test_ls_unavailable_antigravity_warns_and_exits_0(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "SOURCES", [AntigravitySource([MISSING])])
+    out = io.StringIO()
+    err = io.StringIO()
+
+    assert cli.main(["ls", "antigravity"], out=out, err=err) == 0
+    assert out.getvalue() == ""
+    assert "not available" in err.getvalue()
+    assert "antigravity" in err.getvalue()

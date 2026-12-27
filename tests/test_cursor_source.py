@@ -27,7 +27,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def test_default_sources_include_cursor() -> None:
     names = [source.name for source in DEFAULT_SOURCES]
     assert names.count("cursor") == 1
-    assert names == ["codex", "claude", "cursor", "devin"]
+    assert names == ["codex", "claude", "cursor", "devin", "antigravity"]
 
 
 def _make_bubble(bubble_id: str, kind: int, text: str, created_at) -> dict:
