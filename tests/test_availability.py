@@ -1,4 +1,5 @@
 import io
+import tomllib
 from pathlib import Path
 
 import slq.cli as cli
@@ -7,6 +8,7 @@ from slq.sources.antigravity import AntigravitySource
 from slq.sources.claude import ClaudeSource
 from slq.sources.codex import CodexSource
 from slq.sources.devin import DevinSource
+from slq.sources.registry import DEFAULT_SOURCES
 
 BASE = Path(__file__).parent / "fixtures"
 MISSING = BASE / "missing"
@@ -179,3 +181,16 @@ def test_ls_unavailable_antigravity_warns_and_exits_0(monkeypatch) -> None:
     assert out.getvalue() == ""
     assert "not available" in err.getvalue()
     assert "antigravity" in err.getvalue()
+
+
+def test_descriptions_name_every_default_source() -> None:
+    root = Path(__file__).parent.parent
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    intro = next(
+        line
+        for line in (root / "README.md").read_text().splitlines()
+        if line.startswith("`slq` is")
+    )
+    for source in DEFAULT_SOURCES:
+        assert source.name in project["description"].lower()
+        assert source.name in intro.lower()

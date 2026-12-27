@@ -1,7 +1,7 @@
 [project]
 name = "slq"
 version = "0.1.0"
-description = "A session-log query CLI for Codex, Claude, Cursor, and Devin"
+description = "A session-log query CLI for Codex, Claude, Cursor, Devin, and Antigravity"
 authors = [
     { name = "Tomas Gonzalez", email = "tegonzalez@gmail.com" }
 ]

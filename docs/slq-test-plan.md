@@ -13,10 +13,10 @@ Define how `slq` is verified before acceptance.
 | Level          | Scope                                                                                      | Owner              | Fixtures                                            |
 | -------------- | -------------------------------------------------------                                    | ------------------ | --------------------------------------              |
 | unit           | `Record`, schema, FBR lexer/parser, AST eval                                               | `slq` test suite   | `tests/fixtures/` JSONL snippets                    |
-| source-adapter | codex, claude, cursor, and devin mapping to `Record`                                       | source tests       | sample `rollout-*.jsonl`, `*.jsonl`, and SQLite DBs |
+| source-adapter | codex, claude, cursor, devin, and antigravity mapping to `Record`                          | source tests       | sample `rollout-*.jsonl`, `*.jsonl`, and SQLite DBs |
 | source-list    | source admission, availability, listing, and sessions                                      | source tests       | sample source and session fixtures                  |
 | platform       | `logical_cwd()`, `same_path()`, `compatible_python(root)`, and `exec_or_run()`             | `slq` test suite   | temporary interpreters, symlink pairs, PWD values   |
-| integration    | end-to-end `slq` against real Codex, Claude, Cursor, and Devin stores                      | CI or local        | user's own logs, optional                           |
+| integration    | end-to-end `slq` against real Codex, Claude, Cursor, Devin, and Antigravity stores         | CI or local        | user's own logs, optional                           |
 | doc-graph      | `dg lint` on governed docs                                                                 | doc-graph protocol | `docs/` and `.planning/`                            |
 
 ## Unit Tests
@@ -80,6 +80,12 @@ Define how `slq` is verified before acceptance.
 - Closing the stdout pipe while output is streaming exits 0 without a shutdown-time `BrokenPipeError`.
 - Context selection is exercised through the extracted `with_context()` seam without changing its observable records.
 - Default source registration is owned by `sources.registry`, so adding an adapter does not add imports to `cli.py`.
+- `TimeBounds` is inclusive and normalizes to UTC; impossible bounds read no logs.
+- `--since` opens only recently written files, `--until` keeps files modified later, and `disable_mtime_prune` restores a full scan.
+- `-C` with `--since` or `--until` selects matches inside the bounds and still emits neighbors outside them.
+- Undated records are admitted by SQL pushdown and by the cursor alike, and epoch seconds, milliseconds, and nanoseconds normalize to the same instant.
+- Starting inside a large rollout returns the same records and ids as reading it from the first byte, including boundary timestamps and `-C`, and falls back on missing or backwards timestamps.
+- An unknown `-F` field exits 2 with a one-line error and no traceback.
 
 ## Source Adapter Tests
 
@@ -91,6 +97,13 @@ Define how `slq` is verified before acceptance.
 - `cursor` reads all bubbles through one joined query per store and merges every admitted store in timestamp order.
 - Cursor ISO offsets and epoch milliseconds produce the same UTC projection in SQL and Python.
 - A Cursor background database failure reaches the iterator consumer without a hang or thread-only traceback.
+- `antigravity` admits a store or a container of stores, lists admitted roots with their `profile`, and skips non-matching roots on `:profile/.../` before opening a database.
+- `antigravity` joins summary rows with transcripts, prefers the full transcript over the compact one, and reports a copied conversation once.
+- `antigravity` reads uncheckpointed WAL rows, falls back to transcripts when the database is unreadable, never selects `raw_summary`, and keeps non-UUID ids out of the filesystem.
+- `antigravity` strips injected context from user input while `raw` keeps the original step.
+- `antigravity` keeps undated steps under `--until` with and without `-C`, survives a malformed workspace URI, and applies `session_id` and `--since` filters before hydrating rows and transcripts.
+- `claude` returns events before `--until` from a session whose sidecar start time is later.
+- `devin` session rows count every event under bounds and content filters, and `-C` changes no matches.
 - `devin` `short_hash` is 12-16 characters and distinguishable from codex/claude 8-character UUID prefixes.
 - `codex` and `claude` `sessions()` return `SessionRecord`s with `default_fields = ("timestamp", "short_hash")`.
 - `DataSource.list()` returns one `SourceRecord` per admitted path with `default_fields = ("tool", "path")`.
@@ -113,7 +126,7 @@ Define how `slq` is verified before acceptance.
 - `uv run pytest -x` passes on Linux and macOS with a host-owned virtual environment.
 - `dg lint` passes for every `docs/*.md` and `.planning/*.md`.
 - `slq` can list sources (`slq ls`) and session files (`ls <source>`); bare `slq` prints usage.
-- `slq` can list sessions, filter by date, and grep across codex, claude, cursor, and devin logs.
+- `slq` can list sessions, filter by date, and grep across codex, claude, cursor, devin, and antigravity logs.
 - `slq ls codex` deduplicates a symlinked root and `slq ls` prints only admitted paths.
 - `slq` supports `plain`, `json`, and `text` output.
 - `plain` output aligns columns on a TTY and is tab-separated when piped.
@@ -122,3 +135,4 @@ Define how `slq` is verified before acceptance.
 - `slq ls codex` and `slq ls claude` complete quickly without loading full file contents.
 - `slq ls devin` and devin queries run SQL pushdown and do not fetch every row.
 - `slq ls cursor` and cursor queries run SQL pushdown and do not fetch every bubble.
+- `slq ls antigravity` reads summary metadata without opening transcripts that are already dated.
