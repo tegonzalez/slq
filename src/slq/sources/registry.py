@@ -1,3 +1,4 @@
+from .antigravity import AntigravitySource
 from .claude import ClaudeSource
 from .codex import CodexSource
 from .cursor import CursorSource
@@ -8,4 +9,5 @@ DEFAULT_SOURCES = [
     ClaudeSource(),
     CursorSource(),
     DevinSource(),
+    AntigravitySource(),
 ]

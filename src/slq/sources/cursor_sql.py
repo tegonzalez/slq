@@ -1,3 +1,6 @@
+import datetime
+from typing import List, Tuple
+
 from ..pushdown import SQLBuilder, SQLColumn
 
 EVENT_KINDS = ("user", "agent", "thinking", "tool_call", "tool_output", "meta", "other")
@@ -10,9 +13,15 @@ _BUBBLE_ID = (
 _BUBBLE_TYPE = "json_extract(k.value, '$.type')"
 _WORKSPACE = "COALESCE(json_extract(h.value, '$.workspaceIdentifier.uri.fsPath'), '')"
 
+# Sortable to the microsecond and signed, exactly as records read ``createdAt``.
+_SORT_KEY = "slq_timestamp(json_extract(k.value, '$.createdAt'))"
+# A header's ``lastUpdatedAt`` can trail its newest bubble by days, so ``--since``
+# leaves this much room before skipping a composer.
+_HEADER_LAG = datetime.timedelta(days=7)
+
 _TIMESTAMP = (
     "CASE "
-    f"WHEN typeof(json_extract(k.value, '$.createdAt')) IN ('integer', 'real') "
+    "WHEN typeof(json_extract(k.value, '$.createdAt')) IN ('integer', 'real') "
     "THEN COALESCE(strftime('%Y-%m-%d %H:%M:%S', "
     "json_extract(k.value, '$.createdAt') / 1000.0, 'unixepoch'), '') "
     "ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', "
@@ -39,7 +48,7 @@ def columns() -> SQLBuilder:
             "session_id": SQLColumn(_BUBBLE_COMPOSER),
             "record_id": SQLColumn(_BUBBLE_ID),
             "parent_id": SQLColumn("''"),
-            "timestamp": SQLColumn(_TIMESTAMP),
+            "timestamp": SQLColumn(f"substr({_SORT_KEY}, 1, 19)"),
             "end_timestamp": SQLColumn("''"),
             "kind": SQLColumn(_KIND),
             "role": SQLColumn(_ROLE),
@@ -59,20 +68,16 @@ def columns() -> SQLBuilder:
 
 
 def event_query(where: str) -> str:
-    """Return the one joined Cursor event query for a store.
-
-    The query bounds the ``cursorDiskKV`` key range so all bubble records for
-    every composer come from a single statement.  The caller supplies the
-    pushdown ``where`` clause and its parameters.
-    """
+    """Return the lazy composer-bounded Cursor event query for a store."""
     return (
         "SELECT k.key, k.value, h.value AS header_value "
-        "FROM cursorDiskKV k "
-        "LEFT JOIN composerHeaders h "
-        f"ON h.composerId = {_BUBBLE_COMPOSER} "
-        "WHERE k.key >= 'bubbleId:' AND k.key < 'bubbleId;' "
+        "FROM composerHeaders h "
+        "JOIN cursorDiskKV k "
+        "ON k.key >= 'bubbleId:' || h.composerId || ':' "
+        "AND k.key < 'bubbleId:' || h.composerId || ';' "
+        "WHERE 1 = 1 "
         f"AND ({where}) "
-        f"ORDER BY {_TIMESTAMP}, k.key"
+        f"ORDER BY h.rowid, {_TIMESTAMP}, k.key"
     )
 
 
@@ -84,4 +89,30 @@ def session_query() -> str:
         "WHERE k.key >= 'bubbleId:' || h.composerId || ':' "
         "AND k.key < 'bubbleId:' || h.composerId || ';') AS record_count "
         "FROM composerHeaders h ORDER BY h.createdAt, h.composerId"
+    )
+
+
+def source_event_query(where: str) -> str:
+    """``event_query`` ordered by ``_SORT_KEY``, for connections that define it.
+
+    ``event_query`` itself needs no ``slq_timestamp`` function, but its SQLite
+    ordering is second-precise and reads only epoch milliseconds.
+    """
+    return event_query(where).replace(_TIMESTAMP, _SORT_KEY)
+
+
+def header_filter(
+    since: datetime.datetime, skew_seconds: float
+) -> Tuple[str, List[str]]:
+    """Predicate and parameters skipping composers last updated before ``since``.
+
+    A header without a readable ``lastUpdatedAt`` is always kept.
+    """
+    lag = max(_HEADER_LAG, datetime.timedelta(seconds=skew_seconds))
+    earliest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    cutoff = since - min(lag, since - earliest)
+    cutoff_key = cutoff.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+    return (
+        "COALESCE(NULLIF(slq_timestamp(h.lastUpdatedAt), ''), ?) >= ?",
+        [cutoff_key, cutoff_key],
     )

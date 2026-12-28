@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .. import platform
 from ..eval import allows_value
+from ..pushdown import QueryRequest, TimeBounds
 from ..query import QueryAST
 from ..schema import Record, SourceRecord
 
@@ -27,7 +28,17 @@ class DataSource(ABC):
             return [Path(p) for p in env["paths"]]
         return list(self.default_paths)
 
+    def time_bounds(self, env: Optional[Dict[str, Any]] = None) -> TimeBounds:
+        return TimeBounds.from_env(env)
+
+    def query_request(
+        self, ast: Optional[QueryAST] = None, env: Optional[Dict[str, Any]] = None
+    ) -> QueryRequest:
+        return QueryRequest.from_args(ast, env)
+
     def can_answer(self, ast: QueryAST, env: Optional[Dict[str, Any]] = None) -> bool:
+        if self.time_bounds(env).is_impossible:
+            return False
         return allows_value(ast, "tool", self.name) and self.available(env)
 
     @abstractmethod
@@ -112,7 +123,9 @@ def _parse_timestamp(value: Any) -> Optional[datetime.datetime]:
         return value
     if isinstance(value, (int, float)):
         v = value
-        if v > 1e12:
+        if abs(v) > 1e15:
+            v = v / 1_000_000_000.0
+        elif abs(v) > 1e12:
             v = v / 1000.0
         return datetime.datetime.fromtimestamp(v, tz=datetime.timezone.utc)
     if isinstance(value, str):
@@ -124,6 +137,33 @@ def _parse_timestamp(value: Any) -> Optional[datetime.datetime]:
         except ValueError:
             return None
     return None
+
+
+def _utc_timestamp(value: Any) -> Optional[datetime.datetime]:
+    """``_parse_timestamp`` normalized to UTC, the zone query bounds are in.
+
+    A value no ``datetime`` can hold reads as undated.
+    """
+    try:
+        timestamp = _parse_timestamp(value)
+        if timestamp is None:
+            return None
+        return timestamp.astimezone(datetime.timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def _sql_timestamp(value: Any) -> str:
+    """SQL function giving ``value`` as sortable UTC text, ``''`` if undated.
+
+    The text is ``YYYY-MM-DD HH:MM:SS.ffffff``; its first 19 characters are what
+    a record shows. SQLite date functions round fractional seconds, which moves
+    events across bounds and past each other, so sources share the Python rules.
+    """
+    timestamp = _utc_timestamp(value)
+    if timestamp is None:
+        return ""
+    return timestamp.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
 
 
 def _model_from(obj: Any) -> Optional[str]:
@@ -152,4 +192,18 @@ def _file_mtime(file: Path) -> Optional[datetime.datetime]:
         return None
 
 
+def file_mtime_ns(path: Path) -> Optional[int]:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
 
+
+def sqlite_store_mtime_ns(db_path: Path) -> Optional[int]:
+    """Uncheckpointed updates may only have touched the write-ahead log."""
+    times = (file_mtime_ns(db_path), file_mtime_ns(Path(f"{db_path}-wal")))
+    return max((t for t in times if t is not None), default=None)
+
+
+def mtime_may_match(mtime_ns: Optional[int], bounds: TimeBounds) -> bool:
+    return bounds.admits_mtime_ns(mtime_ns)

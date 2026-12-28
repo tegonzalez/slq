@@ -27,7 +27,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def test_default_sources_include_cursor() -> None:
     names = [source.name for source in DEFAULT_SOURCES]
     assert names.count("cursor") == 1
-    assert names == ["codex", "claude", "cursor", "devin"]
+    assert names == ["codex", "claude", "cursor", "devin", "antigravity"]
 
 
 def _make_bubble(bubble_id: str, kind: int, text: str, created_at) -> dict:
@@ -130,7 +130,7 @@ def test_cursor_events_use_one_joined_statement(cursor_db: Path) -> None:
 
     assert [record.record_id for record in records] == [USER_BUBBLE_ID]
     assert len(selects) == 1
-    assert "LEFT JOIN composerHeaders" in selects[0]
+    assert "JOIN cursorDiskKV" in selects[0]
 
 
 def test_cursor_records_both_createdat_shapes_and_since(cursor_db: Path) -> None:

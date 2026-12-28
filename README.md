@@ -4,13 +4,13 @@ doc-graph: "When there is an intention to amend this document, first Adhere to [
 
 # slq
 
-`slq` is a small command-line tool for querying session logs from Codex, Claude, Cursor, and Devin with one language and one `Record` schema. It runs on Linux and macOS.
+`slq` is a small command-line tool for querying session logs from Codex, Claude, Cursor, Devin, and Antigravity with one language and one `Record` schema. It runs on Linux and macOS.
 
 ## Features
 
 | Feature                          | What it gives you                                                                            |
 | -------------------------------- | --------------------------------------------------------------                               |
-| Single query surface             | Query Codex, Claude, Cursor, and Devin logs with the same FBR expression                     |
+| Single query surface             | Query Codex, Claude, Cursor, Devin, and Antigravity logs with the same FBR expression        |
 | Field-bounded regex (FBR)        | `:k/session/`, `:d/2026-08-29/`, `/count/`, `!`, `and`, `or`                                 |
 | Source pushdown                  | Skip files the query proves cannot match                                                     |
 | Lazy cursor                      | Stream records one pass; limit, time range, and stats overlays                               |

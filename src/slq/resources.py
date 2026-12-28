@@ -1,9 +1,108 @@
+import datetime
 import json
+import os
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 from .workqueue import WorkQueue, get_workqueue
+
+SEEK_MIN_BYTES = 4_000_000
+_SEEK_MARGIN = 256 * 1024
+_SEEK_WINDOW = 64 * 1024
+_TAIL_LIMIT = 4 * 1024 * 1024
+_HEAD_LINES = 64
+
+LineTimestamp = Callable[[bytes], Optional[datetime.datetime]]
+
+
+def _line_start(f: BinaryIO, position: int) -> int:
+    """Return the start of the line containing byte ``position``."""
+    end = max(0, position)
+    while end > 0:
+        begin = max(0, end - _SEEK_WINDOW)
+        f.seek(begin)
+        newline = f.read(end - begin).rfind(b"\n")
+        if newline >= 0:
+            return begin + newline + 1
+        end = begin
+    return 0
+
+
+def _head_timestamp(
+    f: BinaryIO, timestamp_of: LineTimestamp
+) -> Optional[datetime.datetime]:
+    f.seek(0)
+    for _ in range(_HEAD_LINES):
+        line = f.readline()
+        if not line:
+            break
+        timestamp = timestamp_of(line)
+        if timestamp is not None:
+            return timestamp
+    return None
+
+
+def _tail_timestamps(
+    f: BinaryIO,
+    size: int,
+    timestamp_of: LineTimestamp,
+    countable: Callable[[bytes], bool],
+) -> List[Tuple[int, datetime.datetime]]:
+    """Return ``(offset, timestamp)`` for the lines that end the file.
+
+    Return nothing if a record among them is undated: bounds do not exclude it.
+    """
+    window = _SEEK_WINDOW
+    while True:
+        begin = max(0, size - window)
+        f.seek(max(0, begin - 1))
+        if begin:
+            f.readline()
+        found = []
+        while True:
+            offset = f.tell()
+            line = f.readline()
+            if not line:
+                break
+            timestamp = timestamp_of(line)
+            if timestamp is not None:
+                found.append((offset, timestamp))
+            elif countable(line):
+                return []
+        if found or not begin or window >= _TAIL_LIMIT:
+            return found
+        window *= 8
+
+
+def _ordered(
+    probes: List[Tuple[int, datetime.datetime]], skew: datetime.timedelta
+) -> bool:
+    latest: Optional[datetime.datetime] = None
+    for _, timestamp in sorted(probes):
+        if latest is not None and timestamp < latest - skew:
+            return False
+        latest = timestamp if latest is None else max(latest, timestamp)
+    return True
+
+
+def _has_lines(
+    f: BinaryIO, start: int, end: int, countable: Callable[[bytes], bool], want: int
+) -> bool:
+    f.seek(start)
+    while want > 0 and f.tell() < end:
+        want -= countable(f.readline())
+    return want <= 0
 
 
 class FileResource:
@@ -215,6 +314,98 @@ class FileResource:
                     idx += 1
         except (OSError, FileNotFoundError):
             return
+
+    @property
+    def size(self) -> int:
+        self._maybe_refresh()
+        return self._size or 0
+
+    def iter_records_from(
+        self,
+        mapper: Callable[[int, Optional[Dict[str, Any]]], Optional[Any]],
+        start: int = 0,
+    ) -> Iterator[Any]:
+        """Like :meth:`iter_records` from line offset ``start``.
+
+        ``mapper`` receives each line's byte offset, which does not depend on
+        where reading began and does not change as the file is appended to.
+        """
+        self._maybe_refresh()
+        offset = start
+        try:
+            with self.path.open("rb") as f:
+                f.seek(start)
+                for line in f:
+                    if line.strip():
+                        try:
+                            obj = json.loads(line)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            obj = None
+                        rec = mapper(offset, obj)
+                        if rec is not None:
+                            yield rec
+                    offset += len(line)
+        except (OSError, FileNotFoundError):
+            return
+
+    def seek_since(
+        self,
+        timestamp_of: LineTimestamp,
+        target: datetime.datetime,
+        *,
+        skew: datetime.timedelta,
+        context: int = 0,
+        countable: Callable[[bytes], bool] = bytes.strip,
+    ) -> Optional[int]:
+        """Find where to read an append-only log for events from ``target`` on.
+
+        Return ``None`` when the whole file is older than ``target``, otherwise
+        a line offset that leaves a safety margin, and at least ``context``
+        countable lines, before the first such event. Return ``0`` whenever a
+        probe finds no timestamp or timestamps running backwards beyond ``skew``.
+        """
+        try:
+            with self.path.open("rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                head = _head_timestamp(f, timestamp_of)
+                if head is None or head >= target:
+                    return 0
+                tail = _tail_timestamps(f, size, timestamp_of, countable)
+                if not tail:
+                    return 0
+                probes = [(0, head), *tail]
+                if max(timestamp for _, timestamp in tail) < target:
+                    return None if _ordered(probes, skew) else 0
+
+                low, high = 0, size
+                while high - low > _SEEK_WINDOW:
+                    middle = (low + high) // 2
+                    f.seek(middle - 1)
+                    f.readline()
+                    start = f.tell()
+                    line = f.readline() if start < high else b""
+                    if not line.endswith(b"\n"):
+                        high = middle
+                        continue
+                    timestamp = timestamp_of(line)
+                    if timestamp is None:
+                        return 0
+                    probes.append((start, timestamp))
+                    if timestamp < target:
+                        low = f.tell()
+                    else:
+                        high = start
+                if not _ordered(probes, skew):
+                    return 0
+
+                margin = _SEEK_MARGIN
+                start = _line_start(f, low - margin)
+                while start and not _has_lines(f, start, low, countable, context):
+                    margin *= 4
+                    start = _line_start(f, low - margin)
+                return start
+        except OSError:
+            return 0
 
     def records(
         self,

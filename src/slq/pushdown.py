@@ -1,9 +1,124 @@
 import dataclasses
 import datetime
-import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .query import And, Not, Or, QueryAST, Regex, _compile
+from .query import And, Not, Or, QueryAST, Regex
+
+
+def _utc(dt: datetime.datetime) -> datetime.datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
+
+
+@dataclasses.dataclass(frozen=True)
+class TimeBounds:
+    """Inclusive UTC event bounds and conservative storage-level checks."""
+
+    since: Optional[datetime.datetime] = None
+    until: Optional[datetime.datetime] = None
+    skew_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.since is not None:
+            object.__setattr__(self, "since", _utc(self.since))
+        if self.until is not None:
+            object.__setattr__(self, "until", _utc(self.until))
+
+    @classmethod
+    def from_env(cls, env: Optional[Dict[str, Any]] = None) -> "TimeBounds":
+        env = env or {}
+        bounds = env.get("time_bounds")
+        if isinstance(bounds, cls):
+            return bounds
+        return cls(env.get("since"), env.get("until"), env.get("skew_seconds", 60.0))
+
+    @property
+    def is_bounded(self) -> bool:
+        return self.since is not None or self.until is not None
+
+    @property
+    def is_impossible(self) -> bool:
+        return (
+            self.since is not None
+            and self.until is not None
+            and self.since > self.until
+        )
+
+    def admits_timestamp(
+        self, ts: Optional[datetime.datetime], *, allow_none: bool = True
+    ) -> bool:
+        if ts is None:
+            return allow_none
+        if not self.is_bounded:
+            return True
+        ts = _utc(ts)
+        return (self.since is None or ts >= self.since) and (
+            self.until is None or ts <= self.until
+        )
+
+    def overlaps_range(
+        self, start: Optional[datetime.datetime], end: Optional[datetime.datetime]
+    ) -> bool:
+        if self.is_impossible:
+            return False
+        if end is not None and self.since is not None and _utc(end) < self.since:
+            return False
+        return start is None or self.until is None or _utc(start) <= self.until
+
+    def admits_mtime_ns(self, mtime_ns: Optional[int]) -> bool:
+        # A recent append does not rule out events before until.
+        if self.is_impossible:
+            return False
+        if self.since is None or mtime_ns is None:
+            return True
+        since_ns = int(self.since.timestamp() * 1_000_000_000)
+        skew_ns = int(self.skew_seconds * 1_000_000_000)
+        return mtime_ns >= since_ns - skew_ns
+
+    def admits_file(self, path: Path) -> bool:
+        if self.since is None:
+            return True
+        from .sources import file_mtime_ns
+
+        return self.admits_mtime_ns(file_mtime_ns(path))
+
+    def admits_start_date(
+        self,
+        year: int,
+        month: Optional[int] = None,
+        day: Optional[int] = None,
+        *,
+        tz_margin: datetime.timedelta = datetime.timedelta(hours=14),
+    ) -> bool:
+        # A session can resume long after its start date.
+        if self.is_impossible:
+            return False
+        if self.until is None:
+            return True
+        start = datetime.datetime(year, month or 1, day or 1, tzinfo=datetime.UTC)
+        return start - self.until <= tz_margin
+
+    def sql_iso_bounds(
+        self, *, fmt: str = "%Y-%m-%d %H:%M:%S"
+    ) -> Tuple[Optional[str], Optional[str]]:
+        return (
+            self.since.strftime(fmt) if self.since else None,
+            self.until.strftime(fmt) if self.until else None,
+        )
+
+    def sql_epoch_bounds(
+        self, *, millis: bool = False
+    ) -> Tuple[Optional[float], Optional[float]]:
+        scale = 1000 if millis else 1
+        return (
+            self.since.timestamp() * scale if self.since else None,
+            self.until.timestamp() * scale if self.until else None,
+        )
+
+
+EMPTY_TIME_BOUNDS = TimeBounds()
 
 
 @dataclasses.dataclass
@@ -20,6 +135,19 @@ class QueryRequest:
     since: Optional[datetime.datetime] = None
     until: Optional[datetime.datetime] = None
     limit: Optional[int] = None
+
+    @property
+    def bounds(self) -> TimeBounds:
+        return TimeBounds.from_env(
+            {"since": self.since, "until": self.until, **(self.env or {})}
+        )
+
+    @classmethod
+    def from_args(
+        cls, ast: Optional[QueryAST] = None, env: Optional[Dict[str, Any]] = None
+    ) -> "QueryRequest":
+        bounds = TimeBounds.from_env(env)
+        return cls(ast, env, bounds.since, bounds.until, (env or {}).get("limit"))
 
 
 @dataclasses.dataclass
@@ -59,24 +187,28 @@ class SQLBuilder:
         ast: Optional[QueryAST],
         since: Optional[datetime.datetime] = None,
         until: Optional[datetime.datetime] = None,
+        *,
+        bounds: Optional[TimeBounds] = None,
     ) -> Tuple[str, List[Any]]:
+        tb = bounds if bounds is not None else TimeBounds(since=since, until=until)
+        if tb.is_impossible:
+            return "0=1", []
+        since, until = tb.since, tb.until
         where, params = self._visit(ast)
         ts_col = self._columns.get("timestamp")
         if ts_col is not None:
-            if since is not None:
-                ts_sql = ts_col.expr
-                where = f"({where}) AND ({ts_sql} >= ?)"
-                params.append(self._format_dt(since))
-            if until is not None:
-                ts_sql = ts_col.expr
-                where = f"({where}) AND ({ts_sql} <= ?)"
-                params.append(self._format_dt(until))
+            ts_sql = ts_col.expr
+            # Undated rows are admitted, as ``TimeBounds.admits_timestamp`` does:
+            # the bound stands in for them, so each row is converted once.
+            for operator, bound in ((">=", since), ("<=", until)):
+                if bound is None:
+                    continue
+                where = f"({where}) AND COALESCE(NULLIF({ts_sql}, ''), ?) {operator} ?"
+                params.extend([self._format_dt(bound)] * 2)
         return where, params
 
     def _format_dt(self, dt: datetime.datetime) -> str:
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
+        return _utc(dt).strftime("%Y-%m-%d %H:%M:%S")
 
     def _visit(self, node: Optional[QueryAST]) -> Tuple[str, List[Any]]:
         if node is None:
@@ -128,28 +260,19 @@ class SQLBuilder:
             return (clauses[0], params)
         return (f"({' OR '.join(clauses)})", params)
 
+    def _exact(self, node: QueryAST) -> bool:
+        """Whether the clause for ``node`` is the whole predicate, not a superset."""
+        if isinstance(node, Regex):
+            return node.raw != "" and node.field in self._columns
+        if isinstance(node, Not):
+            return self._exact(node.operand)
+        return all(self._exact(op) for op in node.operands)
+
     def _not(self, node: Not) -> Tuple[str, List[Any]]:
+        # Negating a superset would drop rows that match.
+        if not self._exact(node.operand):
+            return ("1=1", [])
         clause, params = self._visit(node.operand)
         if clause == "1=1":
             return ("1=1", [])
         return (f"(NOT {clause})", params)
-
-
-def drop_field(ast: QueryAST, field: str) -> QueryAST:
-    """Return a new AST with all filters on ``field`` replaced by display-only terms.
-
-    This is useful when a source must not push a particular filter down to the
-    storage layer -- for example, ``kind=session`` should not filter event rows
-    because the session record is constructed separately.
-    """
-    if isinstance(ast, Regex):
-        if ast.field == field:
-            return Regex(field=field, pattern=_compile(""), raw="")
-        return ast
-    if isinstance(ast, And):
-        return And([drop_field(op, field) for op in ast.operands])
-    if isinstance(ast, Or):
-        return Or([drop_field(op, field) for op in ast.operands])
-    if isinstance(ast, Not):
-        return Not(drop_field(ast.operand, field))
-    return ast

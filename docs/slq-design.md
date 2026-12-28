@@ -13,7 +13,7 @@ Define the architecture that lets a single `Record` schema, a single query langu
 | Term             | Meaning                                                                                                     |
 | -------------    | ----------------------------------------------------------------------------------------------------------- |
 | `Record`         | Common dataclass produced by every source and consumed by every output                                      |
-| `DataSource`     | Protocol for a source of `Record`s; codex, claude, cursor, and devin are implementations                    |
+| `DataSource`     | Protocol for a source of `Record`s; codex, claude, cursor, devin, and antigravity are implementations       |
 | `candidate root` | Discovery location declared by a source whether or not it exists on this host                               |
 | `admitted path`  | Candidate root that exists, satisfies the source predicate, and is distinct by filesystem identity          |
 | `available`      | A source has at least one admitted path                                                                     |
@@ -21,6 +21,7 @@ Define the architecture that lets a single `Record` schema, a single query langu
 | `FBR`            | Field-bounded regex query language                                                                          |
 | `QueryAST`       | Parsed, validated FBR expression                                                                            |
 | `QueryRequest`   | Encapsulated query parameters passed to a source, including the AST and time bounds                         |
+| `TimeBounds`     | Inclusive UTC event bounds plus the conservative storage checks sources may apply                           |
 | `SQLBuilder`     | AST-to-SQL translator for database-backed sources                                                           |
 | `Cursor`         | Lazy stream of `Record`s produced by evaluating a query                                                     |
 | `pushdown`       | Source skipping files, rows, or session materialization the AST proves cannot match                         |
@@ -62,7 +63,7 @@ Define the architecture that lets a single `Record` schema, a single query langu
 | Product role   | Read local session logs and emit `Record`s                    |
 | Responsibility | Own source-specific backend discovery, filtering, and mapping |
 | Owned seams    | `SLQS-4`, `SLQS-5`                                            |
-| Decisions      | `SLQD-5`, `SLQD-6`, `SLQD-17`, `SLQD-18`                      |
+| Decisions      | `SLQD-5`, `SLQD-6`, `SLQD-17`, `SLQD-18`, `SLQD-19`, `SLQD-20`, `SLQD-21` |
 
 ### `SLQM-4` Cursor and Output
 
@@ -135,7 +136,7 @@ All sources implement `DataSource.can_answer(ast)`, `DataSource.records(ast, env
 - JSONL records typically contain `role`, `content`, `id`, and `created_at`. Map:
   - `tool` = `codex`
   - `session_id` = session id from filename or index
-  - `record_id` = `id` if present, else a generated id
+  - `record_id` = `id` if present, else `<session_id>-<byte offset of the line>`
   - `timestamp` = `created_at`
   - `kind` = `role` normalized to `user`, `agent`, `thinking`, `tool_call`, `tool_output`, `meta`, or `other`
   - `role` = original `role`
@@ -167,7 +168,7 @@ All sources implement `DataSource.can_answer(ast)`, `DataSource.records(ast, env
 - Candidate roots: `~/.devin/sessions.db`, `~/.local-rw/share/devin/cli/sessions.db`, and `~/.local/share/devin/cli/sessions.db`; `env["paths"]` replaces this list.
 - Admission predicate: the candidate is an existing file; every admitted database is queried.
 - One SQLite database holds `message_nodes` rows keyed by `session_id` and `node_id`. Each `chat_message` blob is a JSON object.
-- The source builds a `QueryRequest` from the FBR AST, `since`/`until` bounds, and source environment. `SQLBuilder` translates the AST into a parameterized SQLite `WHERE` clause; `kind`, `content` regex, `timestamp`, and `session_id` filters run in the database.
+- The source builds a `QueryRequest` from the FBR AST, `since`/`until` bounds, and source environment. `SQLBuilder` translates the AST into a parameterized SQLite `WHERE` clause; `kind`, `content` regex, `timestamp`, and `session_id` filters run in the database. A query that needs session rows or context instead selects whole sessions by `session_id`, `cwd`, `project`, and whether any row is in bounds, and the cursor filters their rows. `SQLBuilder` does not push a negation whose operand it can only partly express.
 - Map:
   - `tool` = `devin`
   - `session_id` = `message_nodes.session_id`
@@ -193,6 +194,25 @@ All sources implement `DataSource.can_answer(ast)`, `DataSource.records(ast, env
 - The async event producer streams through a bounded queue. Completion is signaled in a `finally` path and a producer exception is re-raised by the consuming iterator.
 - Bubble type `1` maps to `kind=user` and `role=user`; type `2` maps to `kind=agent` and `role=assistant`; other values map to `other`.
 - Session rows use the composer id, header name or subtitle, UTC creation/update timestamps, duration, and a bubble-range count.
+
+### Antigravity
+
+- Candidate roots: `$ANTIGRAVITY_DIR`; `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, `~/.gemini/antigravity-ide`; `$ORCA_AGY_SESSIONS_DIR`; `~/Library/Application Support/orca/agy-sessions` and `~/.config/orca/agy-sessions`. `env["paths"]` replaces this list.
+- Admission predicate: the candidate is a store, or a directory with at least one immediate non-hidden child store. A store has `conversation_summaries.db` or `brain/`.
+- Metadata: the `conversation_summaries` table, read through `mode=ro` with `query_only` and a busy timeout. `immutable=1` is not used because it would hide rows still in the WAL. An unreadable database leaves the transcripts queryable.
+- Events: `brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, else `transcript.jsonl`, read through the `ResourceManager`. String tool arguments in the compact variant are JSON-decoded once.
+- Map:
+  - `tool` = `antigravity`
+  - `profile` = `cli`, `app`, `ide`, `orca`, or the root directory name
+  - `session_id` = conversation UUID; `short_hash` is its first eight characters
+  - `record_id` = `<conversation>-<step_index>`, with `-thinking` or `-tool_call` for those facets of a planner step
+  - `parent_id` = `parent_conversation_id`, else the sender announced by a subagent's step-0 system message
+  - `timestamp` = step `created_at`; zero-time sentinels are treated as absent
+  - `kind` = `user` for `USER_INPUT`; `thinking`, `agent`, and `tool_call` for the parts of `PLANNER_RESPONSE`; `tool_output` for `GENERIC`; `meta` for system, error, and checkpoint steps; `other` otherwise
+  - `rec_type` = step `type`
+  - `cwd` = first workspace URI that is not an Orca chat-scratch or ACP listing directory
+  - `project` = `cwd` directory name, else a non-default `project_id`
+- Session row: `record_id` = conversation UUID, `content` = title and preview, `timestamp` = first event or database input time, `end_timestamp` = database modification time or last event, `record_count` = `step_count`. Listings use database metadata and open a transcript header only to date a row.
 
 Inspect the actual files under `~/.codex`, `~/.claude`, the Cursor global-storage directory, `~/.devin`, and the Devin CLI share directories to confirm field names; the structure may vary by tool version.
 
@@ -379,6 +399,42 @@ Inspect the actual files under `~/.codex`, `~/.claude`, the Cursor global-storag
 | Rejection reason  | Per-composer queries create N+1 traffic; eager reads defeat streaming; an exception before an unguarded sentinel leaves the consumer blocked; retaining wall-clock offsets disagrees with SQLite's UTC normalization                                                                  |
 | Affected surfaces | `src/slq/sources/cursor.py`, `src/slq/sources/cursor_sql.py`, `SQLBuilder`, and source registration                                                                                                                                                                                   |
 | Status            | current                                                                                                                                                                                                                                                                               |
+
+### `SLQD-19` Time Bounds Prune Storage Conservatively
+
+| Field             | Value |
+| ----------------- | ----- |
+| Decision          | One `TimeBounds` value carries `--since` and `--until` to the cursor, context selection, SQL pushdown, and source pruning. Storage checks may only skip data that cannot match: modification time prunes on `since` alone, with 60 seconds of skew |
+| Rationale         | Recent-history queries should not open old logs, and every consumer must agree on the same inclusive UTC bounds |
+| Alternatives      | Per-record filtering only; pruning on both bounds by modification time; a time index |
+| Rejection reason  | Per-record filtering reads every file; a modification time says nothing about the earliest event; an index needs maintenance |
+| Consequence       | A log whose modification time is older than its events can be skipped; callers can set `env["disable_mtime_prune"]`, which also turns off `SLQD-21` |
+| Affected surfaces | `pushdown.py`, `cursor.py`, `context.py`, `cli.py`, and source adapters |
+| Status            | current |
+
+### `SLQD-20` Antigravity Joins Summary Database and Transcripts
+
+| Field             | Value |
+| ----------------- | ----- |
+| Decision          | The Antigravity source takes session metadata from `conversation_summaries.db` and events from the per-conversation transcript, and unions the two by conversation UUID |
+| Rationale         | The database lists sessions cheaply but holds no events, and it can lag the transcripts |
+| Alternatives      | Database only; transcripts only |
+| Rejection reason  | The database alone cannot answer content queries or show unlisted conversations; transcripts alone force a full scan for every listing |
+| Consequence       | Activity is the later of the database and transcript times. SQLite may create WAL sidecars when reading, which only makes the store-level `since` check admit more |
+| Affected surfaces | `sources/antigravity.py` and source registration |
+| Status            | current |
+
+### `SLQD-21` Recent Codex Queries Read Newest First and Seek by Time
+
+| Field             | Value |
+| ----------------- | ----- |
+| Decision          | With `--since` or `-n`, Codex reads rollouts newest write first. For a rollout over 4 MB under `--since`, `FileResource.seek_since` skips it when its tail predates the bound, else binary-searches line offsets by timestamp and starts a margin earlier. A line without its own id is identified by its byte offset |
+| Rationale         | A resumed rollout can reach gigabytes while only its end is recent |
+| Alternatives      | Scan from the first byte; line-ordinal ids; a persisted time index |
+| Rejection reason  | A full scan takes tens of seconds; an ordinal requires reading every earlier line; an index writes state and needs maintenance |
+| Consequence       | Seeking trusts append order, checked only at sampled lines, and falls back to the first byte when a sample is undated or runs backwards |
+| Affected surfaces | `resources.py` and `sources/codex.py` |
+| Status            | current |
 
 ### `SLQD-11` On-Demand File Access
 

@@ -1,12 +1,34 @@
 import datetime
+import json
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from ..eval import allows_kind
+from ..eval import allows_kind, allows_value
+from ..pushdown import TimeBounds
 from ..query import QueryAST
-from ..resources import get_resource, get_resource_manager
+from ..resources import SEEK_MIN_BYTES, get_resource, get_resource_manager
 from ..schema import Record, SessionRecord, normalize_kind
-from . import DataSource, _extract_text, _extract_uuid, _file_mtime, _model_from, _parse_timestamp, _session_sort_key
+from . import (
+    DataSource,
+    _extract_text,
+    _extract_uuid,
+    _file_mtime,
+    _model_from,
+    _parse_timestamp,
+    _session_sort_key,
+    file_mtime_ns,
+)
+
+_EVENT_KINDS = (
+    "user",
+    "agent",
+    "thinking",
+    "tool_call",
+    "tool_output",
+    "meta",
+    "other",
+)
+_HEAD_LINES = 64
 
 
 def _has_jsonl(path: Path) -> bool:
@@ -33,10 +55,31 @@ class CodexSource(DataSource):
     def admits(self, path: Path) -> bool:
         return path.is_dir() and _has_jsonl(path)
 
-    def records(self, ast: QueryAST, env: Optional[Dict[str, Any]] = None) -> Iterator[Record]:
+    def records(
+        self, ast: QueryAST, env: Optional[Dict[str, Any]] = None
+    ) -> Iterator[Record]:
+        env = env or {}
+        bounds = self.time_bounds(env)
+        prune = not env.get("disable_mtime_prune")
+        if bounds.is_impossible:
+            return
+        context = env.get("context") or 0
+        for file in self._candidate_files(env, bounds, prune):
+            yield from self._read_file(file, ast, bounds, context, seek=prune)
+
+    def _candidate_files(
+        self, env: Dict[str, Any], bounds: TimeBounds, prune: bool
+    ) -> List[Path]:
+        """Surviving rollouts: newest write first for recent or limited queries."""
+        found: List[Tuple[int, Path]] = []
         for base in self.admitted_paths(env):
-            for file in sorted(base.rglob("*.jsonl")):
-                yield from self._read_file(file, ast)
+            for file in sorted(_session_files(base, bounds)):
+                mtime_ns = file_mtime_ns(file)
+                if not prune or bounds.admits_mtime_ns(mtime_ns):
+                    found.append((mtime_ns or 0, file))
+        if bounds.since is not None or env.get("limit") is not None:
+            found.sort(key=lambda item: (-item[0], str(item[1])))
+        return [file for _, file in found]
 
     def sessions(self, env: Optional[Dict[str, Any]] = None) -> Iterator[Record]:
         manager = get_resource_manager()
@@ -92,51 +135,84 @@ class CodexSource(DataSource):
             raw=None,
         )
 
-    def _read_file(self, file: Path, ast: QueryAST) -> Iterator[Record]:
+    def _read_file(
+        self,
+        file: Path,
+        ast: QueryAST,
+        bounds: TimeBounds,
+        context: int,
+        *,
+        seek: bool,
+    ) -> Iterator[Record]:
         session_id = _extract_session_id(file)
-        file_date = _file_date(file)
-        if not allows_value_on_file(ast, "session_id", session_id, file):
-            return
-        if not allows_value_on_file(ast, "timestamp", file_date, file):
+        if not allows_value(ast, "session_id", session_id):
             return
 
         resource = get_resource(file)
         need_session = allows_kind(ast, "session")
+        start = 0
+        if seek and bounds.since is not None and resource.size > SEEK_MIN_BYTES:
+            # A session row is dated by its first event, so one that began
+            # before ``since`` cannot match and need not be aggregated.
+            if need_session and not context and self._began_before(file, bounds.since):
+                if not any(allows_kind(ast, kind) for kind in _EVENT_KINDS):
+                    return
+                need_session = False
+            if not need_session:
+                skew = datetime.timedelta(seconds=bounds.skew_seconds)
+                earliest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+                start = resource.seek_since(
+                    _line_timestamp,
+                    bounds.since - min(skew, bounds.since - earliest),
+                    skew=skew,
+                    context=context,
+                    countable=_is_record_line,
+                )
+                if start is None:
+                    return
 
-        def mapper(idx: int, obj: Optional[Dict[str, Any]]) -> Optional[Record]:
-            if not obj:
-                return None
-            inner = obj.get("payload", obj)
-            if not isinstance(inner, dict):
-                return None
-            return self._map_record(obj, inner, file, session_id, idx)
+        def mapper(offset: int, obj: Optional[Dict[str, Any]]) -> Optional[Record]:
+            return self._map_record(obj, file, session_id, offset)
 
-        if need_session:
-            records: List[Record] = []
-            for rec in resource.iter_records(mapper):
+        records: List[Record] = []
+        for rec in resource.iter_records_from(mapper, start):
+            if need_session:
                 records.append(rec)
-                yield rec
-            if records:
-                session = self._session_record(records, file, session_id)
-                if session:
-                    yield session
-        else:
-            for rec in resource.iter_records(mapper):
-                yield rec
+            yield rec
+        if records:
+            session = self._session_record(records, file, session_id)
+            if session:
+                yield session
+
+    def _began_before(self, file: Path, since: datetime.datetime) -> bool:
+        seen = 0
+
+        def _decides(obj: Optional[Dict[str, Any]]) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen >= _HEAD_LINES or _event_timestamp(obj) is not None
+
+        found = get_resource(file).first_object(_decides)
+        first = _event_timestamp(found[1]) if found else None
+        return first is not None and first < since
 
     def _map_record(
         self,
-        obj: Dict[str, Any],
-        inner: Dict[str, Any],
+        obj: Optional[Dict[str, Any]],
         file: Path,
         session_id: Optional[str],
-        idx: int,
-    ) -> Record:
-        ts = _parse_timestamp(inner.get("created_at") or obj.get("timestamp"))
+        offset: int,
+    ) -> Optional[Record]:
+        if not isinstance(obj, dict) or not obj:
+            return None
+        inner = obj.get("payload", obj)
+        if not isinstance(inner, dict):
+            return None
+        ts = _record_timestamp(obj)
         role = inner.get("role") or obj.get("role")
         rec_type = inner.get("type") or obj.get("type") or role
         kind = normalize_kind(role or rec_type)
-        record_id = inner.get("id") or f"{session_id}-{idx}"
+        record_id = inner.get("id") or f"{session_id}-{offset}"
         content = _extract_text(inner.get("content"))
         return Record(
             tool=self.name,
@@ -205,6 +281,47 @@ class CodexSource(DataSource):
         )
 
 
+def _record_timestamp(obj: Any) -> Optional[datetime.datetime]:
+    """The timestamp a rollout line's record carries."""
+    if not isinstance(obj, dict) or not obj:
+        return None
+    inner = obj.get("payload", obj)
+    if not isinstance(inner, dict):
+        return None
+    return _parse_timestamp(inner.get("created_at") or obj.get("timestamp"))
+
+
+def _event_timestamp(obj: Any) -> Optional[datetime.datetime]:
+    """Like ``_record_timestamp``, but only for events a session is dated by."""
+    timestamp = _record_timestamp(obj)
+    if timestamp is None:
+        return None
+    inner = obj.get("payload", obj)
+    role = inner.get("role") or obj.get("role")
+    rec_type = inner.get("type") or obj.get("type") or role
+    return None if normalize_kind(role or rec_type) == "meta" else timestamp
+
+
+def _load_line(line: bytes) -> Any:
+    try:
+        return json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _line_timestamp(line: bytes) -> Optional[datetime.datetime]:
+    return _record_timestamp(_load_line(line))
+
+
+def _is_record_line(line: bytes) -> bool:
+    obj = _load_line(line)
+    return (
+        isinstance(obj, dict)
+        and bool(obj)
+        and isinstance(obj.get("payload", obj), dict)
+    )
+
+
 def _is_event(obj: Optional[Dict[str, Any]]) -> bool:
     return isinstance(obj, dict) and obj.get("type") != "session_meta"
 
@@ -226,23 +343,27 @@ def _extract_session_id(file: Path) -> Optional[str]:
     return stem
 
 
-def _file_date(file: Path) -> Optional[str]:
-    parts = file.parts
-    try:
-        if len(parts) >= 4:
-            return f"{parts[-4]}-{parts[-3]}-{parts[-2]}"
-    except (ValueError, IndexError):
-        pass
-    return None
+def _session_files(base: Path, bounds: TimeBounds) -> Iterator[Path]:
+    if bounds.until is None:
+        yield from base.rglob("*.jsonl")
+        return
+
+    for root, dirs, files in base.walk():
+        parts = root.relative_to(base).parts
+        if len(parts) == 2:
+            year, month = parts
+            dirs[:] = [day for day in dirs if _admit_day(bounds, year, month, day)]
+        for name in files:
+            if name.endswith(".jsonl"):
+                yield root / name
 
 
-def allows_value_on_file(
-    ast: QueryAST,
-    field: str,
-    value: Optional[str],
-    file: Path,
-) -> bool:
-    from ..eval import allows_value
-    if value is None:
+def _admit_day(bounds: TimeBounds, year: str, month: str, day: str) -> bool:
+    # Unrecognized layouts carry no trustworthy calendar information.
+    if (len(year), len(month), len(day)) != (4, 2, 2):
         return True
-    return allows_value(ast, field, value)
+    try:
+        date = datetime.date.fromisoformat(f"{year}-{month}-{day}")
+    except ValueError:
+        return True
+    return bounds.admits_start_date(date.year, date.month, date.day)
